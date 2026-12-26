@@ -56,39 +56,123 @@ export interface WeatherResult {
   windKmh: number;
 }
 
-export interface OwnerOverrideStatus {
-  configured: boolean;
-  connected: boolean;
-  accountLabel: string | null;
-  userId: string | null;
-  connectedAt?: string | null;
-  freshCooldownRemaining?: string | null;
-  lastError: string | null;
-  pendingLogin: {
-    active: boolean;
-    phoneMasked: string | null;
-    awaitingPassword: boolean;
-  };
-}
-
 export interface TelegramBridgeStatus {
   configured: boolean;
+  mtprotoConfigured: boolean;
+  mtprotoDetails?: {
+    hasApiId: boolean;
+    hasApiHash: boolean;
+    hasSession: boolean;
+  };
   running: boolean;
   mode: 'polling' | 'webhook' | 'stopped';
   webhookUrl: string | null;
+  botId: number | null;
   botUsername: string;
   botFirstName: string;
   canReadAllGroupMessages: boolean | null;
   updatesProcessed: number;
   lastEvent: string | null;
   lastError: string | null;
-  ownerOverride?: OwnerOverrideStatus;
+  publicAccessWarning: string | null;
 }
 
 export interface AppStateResponse {
-  settings: GroupSettings;
-  members: GroupMember[];
-  messages: ChatMessage[];
-  pinnedMessage: ChatMessage | null;
   telegram: TelegramBridgeStatus;
 }
+
+export type StudioTab =
+  | 'status'
+  | 'chat'
+  | 'checker'
+  | 'dictionary'
+  | 'wordseek'
+  | 'search'
+  | 'transcribe'
+  | 'live';
+
+export interface WordSeekApiGuess {
+  guess: string;
+  states: Array<'correct' | 'present' | 'absent'>;
+  guessedByName?: string;
+}
+
+export interface WordSeekApiGameState {
+  id: number;
+  mode: 'regular' | 'daily';
+  wordLength: 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13;
+  maxGuesses: number;
+  guesses: WordSeekApiGuess[];
+  status: 'active' | 'won' | 'lost';
+  solution?: string;
+  scoreAwarded?: number;
+  dayNumber?: number;
+  dateStr?: string;
+  shareText?: string;
+  keyboardStates: Record<string, 'correct' | 'present' | 'absent'>;
+}
+
+export interface WordSeekApiLeaderboardItem {
+  userId: number;
+  name: string;
+  username: string | null;
+  totalScore: number;
+  wins: number;
+}
+
+export type FreeChatModel = 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite';
+
+export type DictionaryLanguage = 'auto' | 'english' | 'hindi' | 'hinglish';
+
+export type CaExamLevel = 'auto' | 'foundation' | 'intermediate' | 'final';
+
+export type DocumentAnalysisMode = 'auto' | 'strict_check' | 'solve_read';
+
+export interface StudioAttachmentInput {
+  fileName: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
+export interface IcaiCheckResponse {
+  mode: DocumentAnalysisMode;
+  caLevel: CaExamLevel;
+  detectedLanguage: 'english' | 'hindi' | 'hinglish' | 'other';
+  report: string;
+  modelUsed: string;
+}
+
+export interface DictionaryResponse {
+  query: string;
+  detectedLanguage: 'english' | 'hindi' | 'hinglish' | 'other';
+  entry: string;
+  modelUsed: string;
+}
+
+export interface GroundingSource {
+  title: string;
+  uri: string;
+}
+
+export interface StudioChatMessage {
+  id: string;
+  role: 'user' | 'model';
+  text: string;
+  model?: string;
+  sources?: GroundingSource[];
+  createdAt: string;
+}
+
+export interface SearchGroundingResponse {
+  answer: string;
+  sources: GroundingSource[];
+  webSearchQueries: string[];
+  modelUsed: string;
+}
+
+export interface TranscribeResponse {
+  transcript: string;
+  modelUsed: string;
+}
+
+export type LiveVoiceName = 'Zephyr' | 'Puck' | 'Charon' | 'Kore' | 'Fenrir';

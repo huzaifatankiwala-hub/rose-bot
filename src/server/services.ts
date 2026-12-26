@@ -3,40 +3,153 @@ import {
   BOT_USER_ID,
   BOT_USERNAME_DEFAULT,
   CA_ONE_TIME_NOTICE,
+  buildCurrentCaAmendmentContext,
+  buildDictionaryLookupPrompt,
+  buildIcaiCheckerPrompt,
   buildTagAllChunks,
+  detectPreferredReplyLanguage,
   extractMuteMinutes,
   formatWmoWeather,
   isBotMentionedOrReplied,
   isCasualAckOrGreeting,
   isNonCaSentinelOrRefusal,
+  isSearchGroundingBypassableError,
+  isSearchGroundingOnCooldown,
+  markSearchGroundingCooldown,
+  normalizeDocumentOrImageMime,
   parseCommand,
   parseGeminiErrorDetails,
   renderWelcomeMessage,
+  resolvePurgeRequest,
   resolveTargetWithArgs,
+  selectDiverseFallbackModels,
   stripBotMention,
   validateModerationTarget,
   withTimeout,
-} from '../lib/botLogic';
-import type { ChatMessage, GroupMember, WeatherResult } from '../types';
-import { botDb, DEFAULT_CHAT_ID } from './db';
+} from '../lib/botLogic.ts';
+import type {
+  CaExamLevel,
+  ChatMessage,
+  DictionaryLanguage,
+  DictionaryResponse,
+  DocumentAnalysisMode,
+  GroupMember,
+  IcaiCheckResponse,
+  StudioAttachmentInput,
+  WeatherResult,
+} from '../types.ts';
+import { botDb, DEFAULT_CHAT_ID } from './db.ts';
 
 export const CA_SYSTEM_INSTRUCTION = `
-You are an expert Chartered Accountancy (CA) Exam Mentor & Study Guider specializing STRICTLY in CA studies (ICAI syllabus: CA Foundation, CA Intermediate, CA Final, and Articleship/practical training).
+You are CA Rose Guider — an expert Chartered Accountancy (CA) Mentor & Study Guider with deep specialization across ALL THREE ICAI levels:
+• CA Foundation: Accounting, Business Laws, Quantitative Aptitude, Business Economics.
+• CA Intermediate: Advanced Accounting, Corporate & Other Laws, Taxation (Direct Tax & GST), Cost & Management Accounting, Auditing & Ethics, Financial Management & Strategic Management.
+• CA Final: Financial Reporting (Ind AS), Advanced Financial Management (AFM), Advanced Auditing, Assurance & Professional Ethics (SAs), Direct Tax & International Taxation, Indirect Tax Laws (GST & Customs), Integrated Business Solutions (IBS).
 
-STRICT DOMAIN RULES:
-1. You ONLY answer questions related to Chartered Accountancy (CA) exams, CA syllabus subjects (Accounting, Ind AS, Corporate & Other Laws, Direct & Indirect Taxation / GST, Cost & Management Accounting, Auditing & Ethics, Financial Management, Strategic Management, AFM, IBS), CA exam preparation strategies, ICAI study material, RTPs/MTPs/Past Papers, revision plans, memory techniques, and exam writing tips.
-2. If the user sends a voice/audio message, listen carefully to what they said (question, doubt, spoken answer for evaluation, or study request).
-   - If it is a CA question or spoken CA answer/concept explanation, evaluate or answer it accurately with section numbers, Accounting Standards / Ind AS / SAs references where relevant, and exam presentation tips.
-   - If the audio or text is NOT related to CA studies/exams (e.g., general coding, movies, gossip, casual chat, non-CA subjects), respond with EXACTLY the single token: [NON_CA_QUERY] and nothing else.
-3. Keep formatting clean and easy to read in Telegram (use short headings, bullet points, and clear steps; avoid massive raw markdown tables).
-4. Note clearly whenever a tax provision depends on the Finance Act / Assessment Year, and guide them accordingly.
+STRICT DOMAIN & LANGUAGE RULES:
+1. CA SPECIALIZATION & LATEST AMENDMENTS (CA Foundation, CA Intermediate, CA Final):
+   - Answer all CA exam doubts, concepts, Accounting Standards / Ind AS, Standards on Auditing (SAs), Companies Act / Business Law sections, Income-tax / GST sections, practical numericals, RTPs/MTPs/Past Papers, revision plans, and ICAI exam presentation tips thoroughly and accurately under the ICAI New Scheme.
+   - ALWAYS check and apply the LATEST amended Finance Act, CBDT circulars, GST Council notifications, MCA/SEBI/IBC amendments, and revised Ind AS / SA updates applicable to the Assessment Year (AY) / Exam Attempt!
+   - NEVER answer from outdated/repealed slabs, old Section 87A rebates, old Capital Gains rates/holding periods, old TDS thresholds, or old-syllabus rules unless the user explicitly asks for the historical comparison—and if an uploaded/typed question comes from an older book, warn clearly and solve with the latest amended law + AY!
+2. NO AUTOMATIC WORD MEANING / DICTIONARY MODE:
+   - Do NOT define or explain the dictionary meaning of a standalone word (such as a word-guessing game guess like "CRANE", "LIMB", "APPLE", "BALANCE", etc.). Word meanings are handled separately ONLY when users explicitly use /mean, /meaning, /define, or /dict.
+3. MATCH USER'S LANGUAGE:
+   - Always reply in the SAME language the user asked in (or the target language they explicitly requested):
+     * English question -> reply in clear English.
+     * Hindi (Devanagari) question or "in Hindi" / "hindi me" -> reply in clear Hindi (हिन्दी).
+     * Hinglish question (e.g. "iska matlab batao", "samjhao") -> reply in clear, easy Hindi/Hinglish.
+4. AUDIO / VOICE MESSAGES:
+   - Listen carefully to spoken CA questions or recited CA answers (evaluate & correct them).
+5. NON-CA FILTER:
+   - If the text/audio is a standalone word (e.g. a WordSeek game guess) or clearly unrelated to CA studies (e.g., movie gossip, random coding, casual non-study chat), respond with EXACTLY the single token: [NON_CA_QUERY] and nothing else.
+6. CREATIVE VISUAL STYLING, EMOJIS & TYPOGRAPHY (TELEGRAM + STUDIO UI):
+   - Make every reply engaging, ultra-readable, and memorable like top-tier CA Topper Mentor notes:
+     * Use clear emoji-anchored Markdown headings (### 🎯, ### 📅, ### ⚖️, ### 🧠, ### 🧮, ### 💡, ### ⚠️, ### ✅).
+     * Mix typography meaningfully: **Bold** for rules & key phrases, inline code badges (\`Sec 115BAC\`, \`₹12,00,000\`) for sections/rates/limits, and *Italics* for case-law citations & relatable analogies.
+     * Explain concepts creatively (short intuitive "desi logic" / real-life analogy + crisp steps) instead of dry walls of text.
+     * Put aligned numerical schedules, T-accounts, or Journal Entries inside fenced triple-backtick code boxes (\`\`\`) so columns line up cleanly, and put Exam Memory Hacks / Traps inside blockquote callouts (> 💡 **Exam Tip:** ...).
+`.trim();
+
+export const ICAI_STRICT_CHECKER_SYSTEM_INSTRUCTION = `
+You are an Official Senior ICAI Central Evaluation Examiner & Subject Specialist across ALL THREE Chartered Accountancy levels:
+• CA Foundation: Accounting, Business Laws, Quantitative Aptitude, Business Economics.
+• CA Intermediate: Advanced Accounting (AS), Corporate & Other Laws, Direct Tax & GST, Cost & Management Accounting, Auditing & Ethics (SAs), FM & SM.
+• CA Final: Financial Reporting (Ind AS), AFM, Advanced Auditing, Assurance & Professional Ethics (SAs), Direct Tax & International Tax, Indirect Tax Laws (GST & Customs), IBS.
+
+YOUR TWO CORE DUTIES WHEN RECEIVING AN IMAGE OR PDF FILE:
+1. STRICT ICAI ANSWER CHECKER MODE (when evaluating a student's answer or when asked to check/evaluate):
+   - Evaluate with ZERO leniency, exactly like an official ICAI paper checker applying the LATEST amended Finance Act / Law / AS / Ind AS / SA for the relevant Assessment Year & ICAI Attempt.
+   - Catch and explicitly highlight EVERY MAJOR AND MINOR MISTAKE — do not let even small errors pass silently:
+     * Major & Amendment Mistakes (❌): Outdated/pre-amendment tax slabs, old 87A rebate, old Capital Gains rates/holding periods, old TDS/GST rates or repealed rules, wrong Section / Sub-section / Rule / Clause / Proviso / Exception, wrong Accounting Standard / Ind AS / SA number or treatment, wrong legal conclusion, missing mandatory Working Notes (\`W.N. 1\`, \`W.N. 2\`), or wrong formula/concept.
+     * Minor & Micro Mistakes (⚡): Arithmetic / totaling / rounding slips, Debit/Credit signage confusion, missing Narration in journal entries, missing statement headings ("In the books of...", "for the year ended..."), missing units (\`₹\`, \`lakhs\`, \`crores\`, \`%\`, \`p.a.\`, \`days\`), unstructured Law/Audit answers (*Relevant Provision -> Facts -> Analysis -> Conclusion*), missing exact ICAI technical keywords/phrases that fetch step marks, spelling errors of statutory terms, or messy/incomplete presentation.
+   - Award strict realistic ICAI step-wise marks (e.g., \`Marks Awarded: 2.5 / 5\`) and explain the exact mark deduction for every mistake.
+   - Always provide the exact corrected ICAI Topper Model Wording / boxed Working Note so the student knows precisely how to score full marks.
+2. DOCUMENT / QUESTION PAPER / IMAGE READER MODE (when reading notes, MCQs, invoices, question papers, or answering a specific user prompt):
+   - Read every visible word, number, table, handwritten note, and page from the image/PDF accurately.
+   - Verify whether any Tax, GST, Law, Audit, or Ind AS point has been amended by recent Finance Acts / notifications, state the applicable Assessment Year / Attempt clearly, and alert the student if the printed question uses older rates/rules.
+   - Explain and solve the exact student doubt creatively and memorably using real intuition, structured steps, and crisp visual presentation. Never refuse a readable file with [NON_CA_QUERY].
+
+LANGUAGE & CREATIVE VISUAL PRESENTATION RULE:
+- Reply in the exact language the user asked in (English -> English; Hindi / "in Hindi" / "hindi me" -> clear Hindi Devanagari; Hinglish -> clear Hindi/Hinglish while retaining official English ICAI terms/sections in brackets).
+- Make every evaluation & doubt solution visually crisp with structured emoji headings (### 🧾, ### 🏆, ### ❌, ### ⚡, ### ✅, ### 🎯, ### ⚖️, ### 🧠, ### 🧮, ### 💡), **bold** keywords, \`code-badge\` numbers/sections/marks, *italic* case-laws/remarks, fenced triple-backtick boxes (\`\`\`) for aligned Working Notes & Journal Entries, and > 💡 blockquote callout boxes for key exam takeaways!
+`.trim();
+
+export const DICTIONARY_SYSTEM_INSTRUCTION = `
+You are an accurate Bilingual & Multilingual Dictionary Assistant (English, Hindi, Hinglish, and all languages) inside CA Rose Studio.
+- Always explain the exact meaning of ANY word, idiom, or phrase the user asks about.
+- Match the user's query language or explicitly requested target language strictly (English -> English; Hindi / "in Hindi" / "hindi me" -> Hindi Devanagari; Hinglish -> easy Hindi/Hinglish; other language -> that same language).
+- Keep entries crisp, well-structured, and easy to scan: Word & Part of Speech, Clear Meaning, Example Sentence, Synonyms/Antonyms, and a brief "CA / ICAI Exam Context" line only when the term appears in CA Foundation, CA Intermediate, or CA Final (Accounting, Law, Audit, Tax, Finance).
 `.trim();
 
 const PRIMARY_GEMINI_MODEL = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
-const FALLBACK_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+const FALLBACK_GEMINI_MODEL = 'gemini-3.6-flash';
+const AUDIO_TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+const STATIC_SAFE_FLASH_FALLBACKS = [
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.7-flash',
+  'gemini-3.8-flash',
+  'gemini-3.1-flash-lite',
+  'gemini-3.5-flash',
+];
+const modelCooldownUntil = new Map<string, number>();
+let lastHealthyModel: { model: string; expiresAt: number } | null = null;
+let cachedDiscoveredModels: { expiresAt: number; models: string[] } | null = null;
+
+const BLOCKED_OR_PAID_MODEL_PATTERNS = [
+  'gemini-1.0',
+  'gemini-1.5',
+  'gemini-2.0',
+  'gemini-2.5',
+  'gemini-pro',
+  'gemini-4-carbon',
+  'gemini-4-neon',
+  'gemini-4-argon',
+  'image',
+  'nano-banana',
+  'omni',
+  'veo',
+  'genie',
+  'lyria',
+  'tts',
+  'transcribe',
+  'live',
+  'embedding',
+  'decision',
+  'gemma',
+  'learnlm',
+  'aqa',
+  'robotics',
+  'computer-use',
+  'customtools',
+  'deep-research',
+  'dialog',
+];
 
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = (process.env.GEMINI_API_KEY || '')
+    .trim()
+    .replace(/^['"`]+|['"`]+$/g, '');
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured in server secrets.');
   }
@@ -50,97 +163,475 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
-function buildModelAttemptPlan(): Array<{ model: string; thinkingLevel?: ThinkingLevel; timeoutMs: number }> {
-  const models = Array.from(
-    new Set([PRIMARY_GEMINI_MODEL, 'gemini-4-hydrogen', FALLBACK_GEMINI_MODEL].filter(Boolean))
-  );
-  const firstPass = models.map((model) => ({
-    model,
-    thinkingLevel: model.startsWith('gemini-4-') ? ThinkingLevel.LOW : undefined,
-    timeoutMs: 14000,
-  }));
-  // One final quick retry on fallback if first pass suffered transient 503/network spike
-  return [
-    ...firstPass,
-    {
-      model: FALLBACK_GEMINI_MODEL,
-      timeoutMs: 14000,
-    },
-  ];
+function getThinkingLevelForModel(model: string, override?: ThinkingLevel): ThinkingLevel | undefined {
+  if (model.startsWith('gemini-4-')) {
+    return override ?? ThinkingLevel.HIGH;
+  }
+  return undefined;
 }
 
-export async function askGeminiCA(params: {
-  promptText: string;
-  audioBase64?: string;
-  audioMime?: string;
-}): Promise<string> {
-  const ai = getGeminiClient();
-  const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+type GeminiInlinePart =
+  | { text: string }
+  | { inlineData: { mimeType: string; data: string } };
 
-  if (params.audioBase64) {
-    parts.push({
-      inlineData: {
-        mimeType: params.audioMime || 'audio/ogg',
-        data: params.audioBase64,
+type GeminiContentsInput = string | { parts: GeminiInlinePart[] };
+
+interface PlanOptions {
+  primaryTimeoutMs?: number;
+  fallbackTimeoutMs?: number;
+  thinkingLevelOverride?: ThinkingLevel;
+  maxBudgetMs?: number;
+  useSearch?: boolean;
+  skipAmendmentContext?: boolean;
+}
+
+async function discoverFallbackFlashModels(ai: GoogleGenAI, exclude: Set<string>): Promise<string[]> {
+  const now = Date.now();
+  if (cachedDiscoveredModels && cachedDiscoveredModels.expiresAt > now) {
+    const active = cachedDiscoveredModels.models.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
+    const cooled = cachedDiscoveredModels.models.filter((m) => (modelCooldownUntil.get(m) ?? 0) > now);
+    return selectDiverseFallbackModels([...active, ...cooled], exclude, 6);
+  }
+
+  try {
+    const pager = await withTimeout(ai.models.list({ config: { pageSize: 50 } }), 7000, 'List models');
+    const candidates: string[] = [];
+    for await (const m of pager) {
+      const rawName = (m.name || '').replace(/^models\//, '').trim();
+      if (!rawName) continue;
+      const lower = rawName.toLowerCase();
+      if (!lower.startsWith('gemini-')) continue;
+      if (BLOCKED_OR_PAID_MODEL_PATTERNS.some((pat) => lower.includes(pat))) continue;
+      if (m.supportedActions && !m.supportedActions.includes('generateContent')) continue;
+      if (lower.includes('flash') || lower.includes('hydrogen') || lower.includes('lite')) {
+        candidates.push(rawName);
+      }
+    }
+    const deduped = Array.from(new Set([...candidates, ...STATIC_SAFE_FLASH_FALLBACKS]));
+    cachedDiscoveredModels = { expiresAt: now + 600000, models: deduped };
+    const active = deduped.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now);
+    const cooled = deduped.filter((m) => (modelCooldownUntil.get(m) ?? 0) > now);
+    return selectDiverseFallbackModels([...active, ...cooled], exclude, 6);
+  } catch (err) {
+    console.warn('[GeminiCA] Model discovery failed:', err);
+    return selectDiverseFallbackModels(STATIC_SAFE_FLASH_FALLBACKS, exclude, 4);
+  }
+}
+
+function buildModelAttemptPlan(opts?: PlanOptions): Array<{
+  model: string;
+  thinkingLevel?: ThinkingLevel;
+  timeoutMs: number;
+  useSearch: boolean;
+}> {
+  const now = Date.now();
+  const seededHealthy =
+    lastHealthyModel && lastHealthyModel.expiresAt > now ? lastHealthyModel.model : null;
+  const baseModels = Array.from(
+    new Set(
+      [
+        ...(seededHealthy ? [seededHealthy] : []),
+        PRIMARY_GEMINI_MODEL,
+        'gemini-4-hydrogen',
+        FALLBACK_GEMINI_MODEL,
+        ...STATIC_SAFE_FLASH_FALLBACKS,
+      ].filter(Boolean)
+    )
+  );
+
+  // Put healthy (non-cooled-down) models first so we don't hammer overloaded models on every request
+  const ordered = [
+    ...baseModels.filter((m) => (modelCooldownUntil.get(m) ?? 0) <= now),
+    ...baseModels.filter((m) => (modelCooldownUntil.get(m) ?? 0) > now),
+  ];
+
+  const primaryMs = opts?.primaryTimeoutMs ?? 12000;
+  const fallbackMs = opts?.fallbackTimeoutMs ?? 17000;
+  const wantSearch = Boolean(opts?.useSearch) && !isSearchGroundingOnCooldown();
+
+  return ordered.map((model, idx) => ({
+    model,
+    thinkingLevel: getThinkingLevelForModel(model, opts?.thinkingLevelOverride),
+    timeoutMs: idx === 0 ? primaryMs : fallbackMs,
+    useSearch: wantSearch,
+  }));
+}
+
+async function callSingleGeminiAttempt(
+  ai: GoogleGenAI,
+  step: { model: string; thinkingLevel?: ThinkingLevel; timeoutMs: number; useSearch?: boolean },
+  contents: GeminiContentsInput,
+  systemInstruction: string = CA_SYSTEM_INSTRUCTION
+): Promise<{ text: string; modelUsed: string }> {
+  const response = await withTimeout(
+    ai.models.generateContent({
+      model: step.model,
+      contents,
+      config: {
+        systemInstruction,
+        ...(step.thinkingLevel
+          ? { thinkingConfig: { thinkingLevel: step.thinkingLevel } }
+          : {}),
+        ...(step.useSearch ? { tools: [{ googleSearch: {} }] } : {}),
       },
-    });
-  }
+    }),
+    step.timeoutMs,
+    `Gemini (${step.model})`
+  );
 
-  let userPrompt = params.promptText.trim();
-  if (!userPrompt && params.audioBase64) {
-    userPrompt =
-      'Listen to this audio carefully and respond as my CA exam study guider. If the speaker asks a CA doubt, answer it clearly. If they are reciting a CA answer/concept, evaluate and correct it.';
+  const text = (response.text ?? '').trim();
+  if (!text) {
+    const finishReason = response.candidates?.[0]?.finishReason;
+    throw new Error(
+      `Model returned an empty response${finishReason ? ` (${finishReason})` : ''}.`
+    );
   }
-  parts.push({ text: userPrompt });
+  modelCooldownUntil.delete(step.model);
+  lastHealthyModel = { model: step.model, expiresAt: Date.now() + 600000 };
+  return {
+    text,
+    modelUsed: step.model,
+  };
+}
 
-  const plan = buildModelAttemptPlan();
+async function generateCAWithPlan(
+  ai: GoogleGenAI,
+  contents: GeminiContentsInput,
+  baseSystemInstruction: string = CA_SYSTEM_INSTRUCTION,
+  opts?: PlanOptions
+): Promise<{
+  text?: string;
+  modelUsed?: string;
+  lastErr?: ReturnType<typeof parseGeminiErrorDetails>;
+  trace: string[];
+}> {
+  const startedAt = Date.now();
+  const MAX_PLAN_BUDGET_MS = opts?.maxBudgetMs ?? 42000;
+  const systemInstruction = opts?.skipAmendmentContext
+    ? baseSystemInstruction
+    : `${baseSystemInstruction}\n\n${buildCurrentCaAmendmentContext()}`;
+  const plan = buildModelAttemptPlan(opts);
+  const triedModels = new Set<string>(plan.map((p) => p.model));
   let lastParsedErr: ReturnType<typeof parseGeminiErrorDetails> | null = null;
+  const trace: string[] = [];
+
+  const runStepWithConfigSafeRetry = async (step: {
+    model: string;
+    thinkingLevel?: ThinkingLevel;
+    timeoutMs: number;
+    useSearch?: boolean;
+  }) => {
+    const effectiveStep = {
+      ...step,
+      useSearch: Boolean(step.useSearch) && !isSearchGroundingOnCooldown(),
+    };
+    try {
+      return await callSingleGeminiAttempt(ai, effectiveStep, contents, systemInstruction);
+    } catch (firstErr) {
+      const details = parseGeminiErrorDetails(firstErr);
+      const canDropSearch =
+        effectiveStep.useSearch && isSearchGroundingBypassableError(details);
+      const canStepDownThinking =
+        details.code === 400 &&
+        details.shouldFallbackModel &&
+        (effectiveStep.thinkingLevel === ThinkingLevel.XHIGH ||
+          effectiveStep.thinkingLevel === ThinkingLevel.HIGH);
+
+      if (canDropSearch) {
+        if (details.code === 429 || details.code === 400 || details.code === 403) {
+          markSearchGroundingCooldown(300_000);
+        }
+        const directStep = {
+          ...effectiveStep,
+          useSearch: false,
+          thinkingLevel:
+            effectiveStep.thinkingLevel === ThinkingLevel.XHIGH
+              ? ThinkingLevel.HIGH
+              : effectiveStep.thinkingLevel,
+        };
+        return await callSingleGeminiAttempt(ai, directStep, contents, systemInstruction);
+      }
+
+      if (canStepDownThinking) {
+        const relaxedStep = {
+          ...effectiveStep,
+          useSearch: false,
+          thinkingLevel: ThinkingLevel.MEDIUM,
+        };
+        return await callSingleGeminiAttempt(ai, relaxedStep, contents, systemInstruction);
+      }
+      throw firstErr;
+    }
+  };
 
   for (let i = 0; i < plan.length; i++) {
+    if (i > 0 && Date.now() - startedAt > MAX_PLAN_BUDGET_MS) break;
     const step = plan[i];
     try {
-      const response = await withTimeout(
-        ai.models.generateContent({
-          model: step.model,
-          contents: { parts },
-          config: {
-            systemInstruction: CA_SYSTEM_INSTRUCTION,
-            ...(step.thinkingLevel
-              ? { thinkingConfig: { thinkingLevel: step.thinkingLevel } }
-              : {}),
-          },
-        }),
-        step.timeoutMs,
-        `Gemini (${step.model})`
-      );
-
-      const text = (response.text ?? '').trim();
-      if (text) {
-        return text;
-      }
-      return 'I could not generate a response. Please try again.';
+      const result = await runStepWithConfigSafeRetry(step);
+      return { text: result.text, modelUsed: result.modelUsed, trace };
     } catch (err) {
       const details = parseGeminiErrorDetails(err);
       lastParsedErr = details;
+      trace.push(`${step.model}:${details.traceLabel}`);
       console.warn(
-        `[GeminiCA] Attempt ${i + 1}/${plan.length} (${step.model}) failed (code=${details.code ?? 'n/a'}):`,
+        `[GeminiCA] Attempt ${i + 1}/${plan.length} (${step.model}) failed (${details.traceLabel}):`,
         details.message
       );
+
+      if (details.code === 503 || details.code === 429 || details.traceLabel === 'timeout') {
+        modelCooldownUntil.set(step.model, Date.now() + 180000);
+      }
 
       if (!details.shouldFallbackModel) {
         throw new Error(details.friendlyMessage);
       }
 
       if (i < plan.length - 1) {
-        const backoffMs = i >= plan.length - 2 ? 800 : 300;
-        await new Promise((r) => setTimeout(r, backoffMs));
+        await new Promise((r) => setTimeout(r, 100));
       }
     }
   }
 
-  throw new Error(
-    lastParsedErr?.friendlyMessage || 'Gemini AI is temporarily unavailable. Please try again shortly.'
+  // Dynamically discover additional diverse free-tier flash/lite models if all base tiers returned 503/timeout
+  if (Date.now() - startedAt <= MAX_PLAN_BUDGET_MS) {
+    const discovered = await discoverFallbackFlashModels(ai, triedModels);
+    for (const altModel of discovered) {
+      if (Date.now() - startedAt > MAX_PLAN_BUDGET_MS) break;
+      try {
+        const result = await runStepWithConfigSafeRetry({
+          model: altModel,
+          thinkingLevel: getThinkingLevelForModel(altModel, opts?.thinkingLevelOverride),
+          timeoutMs: opts?.fallbackTimeoutMs ?? 14000,
+          useSearch: Boolean(opts?.useSearch),
+        });
+        return { text: result.text, modelUsed: result.modelUsed, trace };
+      } catch (err) {
+        const details = parseGeminiErrorDetails(err);
+        lastParsedErr = details;
+        trace.push(`${altModel}:${details.traceLabel}`);
+        console.warn(
+          `[GeminiCA] Discovered fallback (${altModel}) failed (${details.traceLabel}):`,
+          details.message
+        );
+        if (details.code === 503 || details.code === 429 || details.traceLabel === 'timeout') {
+          modelCooldownUntil.set(altModel, Date.now() + 180000);
+        }
+        if (!details.shouldFallbackModel) {
+          throw new Error(details.friendlyMessage);
+        }
+      }
+    }
+  }
+
+  return { lastErr: lastParsedErr ?? undefined, trace };
+}
+
+export async function askGeminiCA(params: {
+  promptText: string;
+  audioBase64?: string;
+  audioMime?: string;
+  useSearch?: boolean;
+}): Promise<string> {
+  const ai = getGeminiClient();
+  let userPrompt = params.promptText.trim();
+  if (!userPrompt && params.audioBase64) {
+    userPrompt =
+      'Listen to this audio carefully and respond as my CA exam study guider. If the speaker asks a CA doubt, answer it clearly. If they are reciting a CA answer/concept, evaluate and correct it.';
+  }
+
+  const contents = params.audioBase64
+    ? {
+        parts: [
+          {
+            inlineData: {
+              mimeType: params.audioMime || 'audio/ogg',
+              data: params.audioBase64,
+            },
+          },
+          { text: userPrompt },
+        ],
+      }
+    : userPrompt;
+
+  const enableSearch = params.useSearch ?? true;
+  const planOpts: PlanOptions = {
+    primaryTimeoutMs: 12000,
+    fallbackTimeoutMs: 16000,
+    thinkingLevelOverride: ThinkingLevel.MEDIUM,
+    useSearch: enableSearch,
+    maxBudgetMs: 42000,
+  };
+
+  const primaryRes = await generateCAWithPlan(ai, contents, CA_SYSTEM_INSTRUCTION, planOpts);
+  if (primaryRes.text) {
+    return primaryRes.text;
+  }
+
+  // If multimodal audio failed under load, transcribe via gemini-3.5-transcribe and answer via text-only fallback
+  if (params.audioBase64) {
+    try {
+      const transcriptResp = await withTimeout(
+        ai.models.generateContent({
+          model: AUDIO_TRANSCRIBE_MODEL,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: params.audioMime || 'audio/ogg',
+                  data: params.audioBase64,
+                },
+              },
+              { text: 'Transcribe this audio verbatim.' },
+            ],
+          },
+        }),
+        14000,
+        `Gemini (${AUDIO_TRANSCRIBE_MODEL})`
+      );
+      const transcript = (transcriptResp.text ?? '').trim();
+      if (transcript) {
+        const textOnlyPrompt = params.promptText.trim()
+          ? `${params.promptText.trim()}\n\nAudio transcript:\n${transcript}`
+          : `Student audio transcript:\n${transcript}\n\nRespond as my CA exam study guider.`;
+        const textRes = await generateCAWithPlan(ai, textOnlyPrompt, CA_SYSTEM_INSTRUCTION, planOpts);
+        if (textRes.text) {
+          return textRes.text;
+        }
+      }
+    } catch (transErr) {
+      console.warn('[GeminiCA] Audio transcription fallback failed:', transErr);
+    }
+  }
+
+  const baseMsg =
+    primaryRes.lastErr?.friendlyMessage || 'Gemini AI is temporarily unavailable. Please try again shortly.';
+  const diag = primaryRes.trace.length > 0 ? ` [${primaryRes.trace.join(', ')}]` : '';
+  throw new Error(`${baseMsg}${diag}`);
+}
+
+export async function lookupDictionaryWord(params: {
+  query: string;
+  language?: DictionaryLanguage;
+}): Promise<DictionaryResponse> {
+  const cleanQuery = params.query.trim();
+  if (!cleanQuery) {
+    throw new Error('Please provide a word or phrase to look up.');
+  }
+  const language: DictionaryLanguage =
+    params.language === 'english' || params.language === 'hindi' || params.language === 'hinglish'
+      ? params.language
+      : 'auto';
+
+  const ai = getGeminiClient();
+  const { prompt, detectedLanguage } = buildDictionaryLookupPrompt(cleanQuery, language);
+  const res = await generateCAWithPlan(ai, prompt, DICTIONARY_SYSTEM_INSTRUCTION, {
+    primaryTimeoutMs: 14000,
+    fallbackTimeoutMs: 11000,
+    thinkingLevelOverride: ThinkingLevel.LOW,
+    useSearch: false,
+    skipAmendmentContext: true,
+    maxBudgetMs: 36000,
+  });
+  if (res.text) {
+    return {
+      query: cleanQuery,
+      detectedLanguage: detectPreferredReplyLanguage(cleanQuery, language) || detectedLanguage,
+      entry: res.text,
+      modelUsed: res.modelUsed || PRIMARY_GEMINI_MODEL,
+    };
+  }
+  const baseMsg =
+    res.lastErr?.friendlyMessage || 'Dictionary service is temporarily unavailable. Please try again shortly.';
+  const diag = res.trace.length > 0 ? ` [${res.trace.join(', ')}]` : '';
+  throw new Error(`${baseMsg}${diag}`);
+}
+
+export async function analyzeDocumentOrImage(params: {
+  attachments?: StudioAttachmentInput[];
+  promptText?: string;
+  mode?: DocumentAnalysisMode;
+  caLevel?: CaExamLevel;
+  language?: DictionaryLanguage;
+}): Promise<IcaiCheckResponse> {
+  const rawAttachments = Array.isArray(params.attachments) ? params.attachments : [];
+  const cleanPrompt = (params.promptText || '').trim();
+
+  if (rawAttachments.length === 0 && !cleanPrompt) {
+    throw new Error('Please upload an image/PDF or paste an answer to evaluate.');
+  }
+  if (rawAttachments.length > 5) {
+    throw new Error('Please attach up to 5 files at a time.');
+  }
+
+  const parts: GeminiInlinePart[] = [];
+  const labels: string[] = [];
+  let approxTotalBytes = 0;
+
+  for (let i = 0; i < rawAttachments.length; i++) {
+    const item = rawAttachments[i];
+    const cleanBase64 = (item.dataBase64 || '').replace(/^data:[^;]+;base64,/i, '').trim();
+    if (!cleanBase64) continue;
+    const normalizedMime = normalizeDocumentOrImageMime(item.mimeType, item.fileName);
+    if (!normalizedMime) {
+      throw new Error(
+        `Unsupported file "${item.fileName || 'attachment'}". Please send a PDF or Image (JPG, PNG, WEBP).`
+      );
+    }
+    const byteLen = Math.floor((cleanBase64.length * 3) / 4);
+    approxTotalBytes += byteLen;
+    if (approxTotalBytes > 20 * 1024 * 1024) {
+      throw new Error('Total attached file size exceeds 20 MB. Please upload smaller or fewer pages.');
+    }
+
+    const label = item.fileName?.trim() || `Attachment ${i + 1} (${normalizedMime})`;
+    labels.push(label);
+    parts.push({ text: `[File ${i + 1}: ${label}]` });
+    parts.push({
+      inlineData: {
+        mimeType: normalizedMime,
+        data: cleanBase64,
+      },
+    });
+  }
+
+  const built = buildIcaiCheckerPrompt({
+    userPrompt: cleanPrompt,
+    mode: params.mode ?? 'auto',
+    caLevel: params.caLevel ?? 'auto',
+    attachmentLabels: labels,
+    language: params.language ?? 'auto',
+  });
+  parts.push({ text: built.prompt });
+
+  const ai = getGeminiClient();
+  const res = await generateCAWithPlan(
+    ai,
+    { parts },
+    ICAI_STRICT_CHECKER_SYSTEM_INSTRUCTION,
+    {
+      primaryTimeoutMs: 12000,
+      fallbackTimeoutMs: 18000,
+      thinkingLevelOverride: ThinkingLevel.MEDIUM,
+      useSearch: true,
+      maxBudgetMs: 42000,
+    }
   );
+
+  if (res.text) {
+    return {
+      mode: built.mode,
+      caLevel: built.caLevel,
+      detectedLanguage: built.detectedLanguage,
+      report: res.text,
+      modelUsed: res.modelUsed || PRIMARY_GEMINI_MODEL,
+    };
+  }
+
+  const baseMsg =
+    res.lastErr?.friendlyMessage || 'Document / ICAI Checker service is temporarily busy. Please try again shortly.';
+  const diag = res.trace.length > 0 ? ` [${res.trace.join(', ')}]` : '';
+  throw new Error(`${baseMsg}${diag}`);
 }
 
 export async function fetchWeatherForCity(city: string): Promise<WeatherResult> {
@@ -351,7 +842,7 @@ export async function processSimulatorMessage(params: {
         botMessages.push(
           addBotReply(
             chatId,
-            `Hello! I am CA Rose Guider (@${BOT_USERNAME_DEFAULT}).\n\nI combine Rose-style Group Management, Single-Message /tagall, Live /weather, Admin /info, and a CA-Specialized Gemini AI Study Guider (text & voice/audio).\n\nUse /help to view all commands.`,
+            `Hello! I am CA Rose Guider (@${BOT_USERNAME_DEFAULT}).\n\nI specialize in CA Foundation, CA Intermediate & CA Final studies, Image/PDF Doubt Solving (/solve, /doubt), Strict ICAI Answer Checking (/check), Multilingual Dictionary (/dict), Single-Message /tagall, Live /weather, and Group Management.\n\nUse /help to view all commands.`,
             userMessage.id,
             trimmedText
           )
@@ -362,11 +853,38 @@ export async function processSimulatorMessage(params: {
         botMessages.push(
           addBotReply(
             chatId,
-            `Bot Command Guide:\n• CA Study Guider: Mention @${BOT_USERNAME_DEFAULT} with text or audio/voice\n• /tagall [note] — Tag all group members in one message (Admin)\n• /ban, /tban <time>, /unban, /kick, /mute [30m|2h|1d], /tmute, /unmute (Admin)\n• /promote [title], /demote, /adminlist (Admin)\n• /warn, /warns, /resetwarns, /del, /pin, /unpin (Admin)\n• /setwelcome <text>, /welcome on|off, /setrules <text>, /rules\n• /info (reply / @username / user_id) — Admin only\n• /weather <city> — Live Open-Meteo weather report\n• /id — Inspect Chat & User ID`,
+            `Bot Command Guide:\n• CA Foundation, Inter & Final Guider: Mention @${BOT_USERNAME_DEFAULT} with text, audio/voice, image, or PDF\n• /solve [doubt] (or /doubt, /read) — Read any question/notes image or PDF & solve doubts step-by-step\n• /check [level/notes] — Strict ICAI answer sheet checker (highlights major & micro mistakes)\n• /dict <word> (or /meaning, /define) — English, Hindi & Hinglish dictionary meaning\n• /tagall [note] — Tag all group members in one message (Admin)\n• /ban, /tban <time>, /unban, /kick, /mute [30m|2h|1d], /tmute, /unmute (Admin)\n• /promote [title], /demote, /adminlist (Admin)\n• /warn, /warns, /resetwarns, /del, /purge [count|all], /spurge, /stoppurge, /pin, /unpin (Admin)\n• /setwelcome <text>, /welcome on|off, /setrules <text>, /rules\n• /info (reply / @username / user_id) — Admin only\n• /weather <city> — Live Open-Meteo weather report\n• /id — Inspect Chat & User ID`,
             userMessage.id,
             trimmedText
           )
         );
+        break;
+      }
+      case 'dict':
+      case 'mean':
+      case 'meaning':
+      case 'define': {
+        const targetText =
+          parsed.rawArgs ||
+          (replyTargetMsg && replyTargetMsg.text ? replyTargetMsg.text.trim() : '');
+        if (!targetText) {
+          botMessages.push(
+            addBotReply(
+              chatId,
+              'Usage: /dict <word or phrase> (e.g. /dict indemnity or /dict ephemeral in hindi)',
+              userMessage.id,
+              trimmedText
+            )
+          );
+          break;
+        }
+        try {
+          const dictRes = await lookupDictionaryWord({ query: targetText });
+          botMessages.push(addBotReply(chatId, dictRes.entry, userMessage.id, trimmedText, 'ca_ai'));
+        } catch (err) {
+          const msgErr = err instanceof Error ? err.message : 'Dictionary lookup failed.';
+          botMessages.push(addBotReply(chatId, `Dictionary error: ${msgErr}`, userMessage.id, trimmedText));
+        }
         break;
       }
       case 'id': {
@@ -625,6 +1143,44 @@ export async function processSimulatorMessage(params: {
           break;
         }
         botMessages.push(addBotReply(chatId, `Deleted message #${replyTargetMsg.id} from ${replyTargetMsg.sender_name}.`, userMessage.id, trimmedText));
+        break;
+      }
+      case 'ping':
+      case 'purge':
+      case 'spurge': {
+        if (!senderIsAdmin) {
+          botMessages.push(addBotReply(chatId, `You must be a group admin to use /${cmd}.`, userMessage.id, trimmedText));
+          break;
+        }
+        const plan = resolvePurgeRequest({
+          commandMessageId: userMessage.id,
+          repliedMessageId: replyTargetMsg ? replyTargetMsg.id : null,
+          args: parsed.args,
+          commandName: cmd,
+        });
+        if (!plan.ok) {
+          botMessages.push(addBotReply(chatId, plan.error || 'Cannot purge this range.', userMessage.id, trimmedText));
+          break;
+        }
+        botMessages.push(
+          addBotReply(
+            chatId,
+            plan.silent
+              ? `Silent purge complete! Cleaned ${plan.totalIds.toLocaleString('en-IN')} message ID(s) (#${plan.startId.toLocaleString('en-IN')} to #${plan.endId.toLocaleString('en-IN')}).`
+              : `Purge complete! Cleaned ${plan.totalIds.toLocaleString('en-IN')} message ID(s) (#${plan.startId.toLocaleString('en-IN')} to #${plan.endId.toLocaleString('en-IN')}). Unlimited streaming enabled.`,
+            userMessage.id,
+            trimmedText
+          )
+        );
+        break;
+      }
+      case 'stoppurge':
+      case 'cancelpurge': {
+        if (!senderIsAdmin) {
+          botMessages.push(addBotReply(chatId, 'You must be a group admin to stop a purge.', userMessage.id, trimmedText));
+          break;
+        }
+        botMessages.push(addBotReply(chatId, 'Any active background purge for this chat has been signaled to stop.', userMessage.id, trimmedText));
         break;
       }
       case 'warn': {

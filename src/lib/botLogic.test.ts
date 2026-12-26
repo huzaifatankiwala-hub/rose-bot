@@ -3,36 +3,75 @@ import assert from 'node:assert/strict';
 import {
   BOT_GROUP_ADDED_GREETING,
   DEFAULT_WELCOME_TEXT,
+  assembleDocumentDoubtPrompt,
+  buildCurrentCaAmendmentContext,
+  buildDictionaryLookupPrompt,
+  buildIcaiCheckerPrompt,
   buildMtprotoAdminRights,
+  buildPurgeContinueUrl,
+  buildPurgeMessageBatches,
   buildTagAllChunks,
   buildTagAllMessage,
+  buildTagFiveChunks,
+  buildTelegramHtmlChunks,
   chunkTelegramText,
+  classifyTelegramDeleteError,
+  clearSearchGroundingCooldown,
+  computeAntiSpamTagDelayMs,
+  computeNextPurgeConcurrency,
   computeSessionCooldownRemaining,
+  detectPreferredReplyLanguage,
   evaluateBotAdminPermissions,
   evaluatePromoteBotRights,
+  extractGroundingSources,
+  extractImageDoubtCommand,
   extractMuteMinutes,
+  extractPublicOriginFromHeaders,
+  extractTelegramMediaCandidates,
   formatBotGroupAddedGreeting,
+  formatDurationClock,
+  formatMarkdownToTelegramHtml,
+  formatNotifyAllHtml,
+  formatPurge48hLimitSummaryHtml,
+  formatTagAllCoverageNoteHtml,
+  formatTagExportJson,
   formatTelegramModErrorHtml,
+  formatUnresolvedTargetError,
   formatWmoWeather,
+  inferCaExamLevel,
+  inferDocumentAnalysisMode,
+  isAmendmentSensitiveCaQuery,
   isBotMentionedOrReplied,
   isCasualAckOrGreeting,
+  isDictionaryLookupRequest,
   isFreshSessionAdminError,
   isNonCaSentinelOrRefusal,
+  isSearchGroundingBypassableError,
+  isSearchGroundingOnCooldown,
   isTelegramAdminLockError,
   isTransientTimeoutOrNetworkError,
+  iteratePurgeBatchesDescending,
+  markSearchGroundingCooldown,
+  normalizeDocumentOrImageMime,
   normalizeWebhookBaseUrl,
   parseCommand,
+  parseMtprotoEnvConfig,
   parseDurationMinutes,
   parseGeminiErrorDetails,
+  parsePurgeCountArg,
+  parseTagImportBackup,
   renderWelcomeMessage,
+  resolvePurgeRequest,
   resolveTargetMember,
   resolveTargetWithArgs,
+  sanitizeAudioMimeType,
+  sanitizeStudioChatModel,
+  selectDiverseFallbackModels,
   stripBotMention,
   validateModerationTarget,
   withTimeout,
-} from './botLogic';
-import { buildZipArchiveBytes } from './zipExport';
-import type { GroupMember } from '../types';
+} from './botLogic.ts';
+import type { GroupMember } from '../types.ts';
 
 const sampleMembers: GroupMember[] = [
   {
@@ -163,6 +202,60 @@ test('buildTagAllChunks packs medium groups in 1 single message and splits mega 
   assert.ok(chunkedRes.chunks.every((c) => c.htmlText.length <= 4096));
   const summed = chunkedRes.chunks.reduce((acc, c) => acc + c.count, 0);
   assert.equal(summed, 162);
+
+  // Deduplication, system account exclusion, and 100-member single-message packing
+  const hundredMembers = Array.from({ length: 100 }, (_, idx) => ({
+    user_id: 7000 + idx,
+    username: idx % 2 === 0 ? `student_user_${idx}` : null,
+    full_name: `Student Member ${idx}`,
+    is_active: true,
+    is_bot: false,
+  }));
+  const withDupesAndSystem = [
+    ...hundredMembers,
+    hundredMembers[0],
+    { user_id: 1087968824, username: 'GroupAnonymousBot', full_name: 'Group', is_active: true, is_bot: false },
+  ];
+  const packed100 = buildTagAllChunks(withDupesAndSystem, 'Important Exam Alert');
+  assert.equal(packed100.totalCount, 100);
+  assert.equal(packed100.chunkCount, 1);
+  assert.equal(packed100.chunks[0].count, 100);
+  assert.ok(packed100.chunks[0].text.length <= 4096);
+
+  assert.equal(
+    formatTagAllCoverageNoteHtml({
+      taggedCount: 25,
+      chunkCount: 1,
+      chatMemberCount: 25,
+      botIsAdmin: true,
+      canReadAllGroupMessages: true,
+    }),
+    null
+  );
+  const partialNote = formatTagAllCoverageNoteHtml({
+    taggedCount: 10,
+    chunkCount: 1,
+    chatMemberCount: 250,
+    botIsAdmin: false,
+    canReadAllGroupMessages: false,
+    mtprotoDiagnostic: 'Live server MTProto secrets status: SESSION=MISSING.',
+  });
+  assert.ok(partialNote?.includes('10/250'));
+  assert.ok(partialNote?.includes('/notifyall'));
+  assert.ok(partialNote?.includes('SESSION=MISSING'));
+
+  const splitNote = formatTagAllCoverageNoteHtml({
+    taggedCount: 250,
+    chunkCount: 3,
+    chatMemberCount: 250,
+    botIsAdmin: true,
+    canReadAllGroupMessages: true,
+  });
+  assert.ok(splitNote?.includes('Split into 3 messages'));
+
+  const notifyHtml = formatNotifyAllHtml('Exam revision at 8 PM <Sharp>!');
+  assert.ok(notifyHtml.includes('<b>📢 Group Announcement</b>'));
+  assert.ok(notifyHtml.includes('&lt;Sharp&gt;'));
 });
 
 test('evaluateBotAdminPermissions explicitly lists missing and granted permissions', () => {
@@ -240,10 +333,146 @@ test('resolveTargetMember, parseDurationMinutes, and extractMuteMinutes handle r
   assert.equal(extractMuteMinutes(['30m'], true, 102), 30);
 });
 
-test('formatWmoWeather and chunkTelegramText work as expected', () => {
+test('formatWmoWeather, chunkTelegramText, and buildPurgeMessageBatches work as expected', () => {
   assert.equal(formatWmoWeather(0), 'Clear sky');
   assert.equal(formatWmoWeather(999), 'Weather update');
   assert.deepEqual(chunkTelegramText('abcde', 2), ['ab', 'cd', 'e']);
+
+  const singlePurge = buildPurgeMessageBatches(100, 100);
+  assert.equal(singlePurge.ok, true);
+  assert.equal(singlePurge.totalIds, 1);
+  assert.deepEqual(singlePurge.batches, [[100]]);
+
+  const rangePurge = buildPurgeMessageBatches(101, 350);
+  assert.equal(rangePurge.ok, true);
+  assert.equal(rangePurge.totalIds, 250);
+  assert.equal(rangePurge.batches.length, 3);
+  assert.equal(rangePurge.batches[0].length, 100);
+  assert.equal(rangePurge.batches[0][0], 101);
+  assert.equal(rangePurge.batches[0][99], 200);
+  assert.equal(rangePurge.batches[2].length, 50);
+  assert.equal(rangePurge.batches[2][49], 350);
+
+  const reversed = buildPurgeMessageBatches(200, 150);
+  assert.equal(reversed.ok, false);
+
+  const aboveThousand = buildPurgeMessageBatches(1, 2000);
+  assert.equal(aboveThousand.ok, true);
+  assert.equal(aboveThousand.totalIds, 2000);
+  assert.equal(aboveThousand.batches.length, 20);
+  assert.equal(aboveThousand.batches[19][99], 2000);
+
+  // Flexible count parsing including 1 crore, lakhs, k, m, and all
+  assert.equal(parsePurgeCountArg('5000'), 5000);
+  assert.equal(parsePurgeCountArg('1,00,00,000'), 10_000_000);
+  assert.equal(parsePurgeCountArg('1cr'), 10_000_000);
+  assert.equal(parsePurgeCountArg('2crore'), 20_000_000);
+  assert.equal(parsePurgeCountArg('5lakh'), 500_000);
+  assert.equal(parsePurgeCountArg('25k'), 25_000);
+  assert.equal(parsePurgeCountArg('all'), 'all');
+  assert.equal(parsePurgeCountArg('sab'), 'all');
+  assert.equal(parsePurgeCountArg('invalid_arg'), null);
+
+  const crorePlan = resolvePurgeRequest({
+    commandMessageId: 15_000_000,
+    args: ['1cr'],
+    commandName: 'purge',
+  });
+  assert.equal(crorePlan.ok, true);
+  assert.equal(crorePlan.startId, 5_000_000);
+  assert.equal(crorePlan.endId, 15_000_000);
+  assert.equal(crorePlan.totalIds, 10_000_001);
+  assert.equal(crorePlan.silent, false);
+
+  const allSilentPlan = resolvePurgeRequest({
+    commandMessageId: 12_345_678,
+    args: ['all'],
+    commandName: 'spurge',
+  });
+  assert.equal(allSilentPlan.ok, true);
+  assert.equal(allSilentPlan.startId, 1);
+  assert.equal(allSilentPlan.endId, 12_345_678);
+  assert.equal(allSilentPlan.silent, true);
+  assert.equal(allSilentPlan.isAll, true);
+
+  // Streaming descending batch generator works cleanly on 1 crore+ IDs without pre-allocating
+  const gen = iteratePurgeBatchesDescending(1, 10_000_250);
+  const firstBatch = gen.next().value;
+  const secondBatch = gen.next().value;
+  assert.ok(firstBatch && firstBatch.length === 100);
+  assert.equal(firstBatch[0], 10_000_151);
+  assert.equal(firstBatch[99], 10_000_250);
+  assert.ok(secondBatch && secondBatch.length === 100);
+  assert.equal(secondBatch[0], 10_000_051);
+  assert.equal(secondBatch[99], 10_000_150);
+
+  const exactDescending = [...iteratePurgeBatchesDescending(101, 250)];
+  assert.equal(exactDescending.length, 2);
+  assert.equal(exactDescending[0][0], 151);
+  assert.equal(exactDescending[0][99], 250);
+  assert.equal(exactDescending[1].length, 50);
+  assert.equal(exactDescending[1][0], 101);
+  assert.equal(exactDescending[1][49], 150);
+
+  assert.equal(classifyTelegramDeleteError('Bad Request: message to delete not found'), 'not_found');
+  assert.equal(classifyTelegramDeleteError('Bad Request: MESSAGE_ID_INVALID'), 'not_found');
+  assert.equal(classifyTelegramDeleteError("Bad Request: message can't be deleted"), 'too_old');
+  assert.equal(classifyTelegramDeleteError('Bad Request: not enough rights to delete messages'), 'rights');
+  assert.equal(classifyTelegramDeleteError('Too Many Requests: retry after 5'), 'rate_limit');
+
+  assert.equal(computeNextPurgeConcurrency(5, true), 2);
+  assert.equal(computeNextPurgeConcurrency(2, true, 1, 5), 1);
+  assert.equal(computeNextPurgeConcurrency(3, false, 1, 5), 4);
+  assert.equal(computeNextPurgeConcurrency(5, false, 1, 5), 5);
+
+  assert.equal(
+    buildPurgeContinueUrl('https://example.run.app/api/telegram/webhook', null),
+    'https://example.run.app/api/telegram/purge-continue'
+  );
+  assert.equal(
+    buildPurgeContinueUrl(null, 'https://example.run.app'),
+    'https://example.run.app/api/telegram/purge-continue'
+  );
+  assert.equal(buildPurgeContinueUrl('not-a-url', null), null);
+
+  const missingMtprotoHtml = formatPurge48hLimitSummaryHtml({
+    scannedIds: 14000,
+    skippedTooOld: 184,
+    mtprotoConfigured: false,
+    mtprotoDetails: { hasApiId: true, hasApiHash: false, hasSession: false },
+  });
+  assert.equal(missingMtprotoHtml.includes('48-hour Bot limit'), true);
+  assert.equal(missingMtprotoHtml.includes('TELEGRAM_API_ID'), true);
+  assert.equal(missingMtprotoHtml.includes('TELEGRAM_SESSION'), true);
+  assert.equal(missingMtprotoHtml.includes('API_ID'), true);
+
+  const parsedAliases = parseMtprotoEnvConfig({
+    API_ID: 'App api_id: 24681357',
+    TG_API_HASH: '  0123456789abcdef0123456789abcdef  ',
+    STRING_SESSION: '"1BVtsOHBu1234567890abcdef=="',
+  });
+  assert.equal(parsedAliases.configured, true);
+  assert.equal(parsedAliases.apiId, 24681357);
+  assert.equal(parsedAliases.apiHash, '0123456789abcdef0123456789abcdef');
+  assert.equal(parsedAliases.session, '1BVtsOHBu1234567890abcdef==');
+
+  const parsedCustomKeys = parseMtprotoEnvConfig({
+    MTPROTO_API_ID: '9876543',
+    TELEGRAM_HASH: 'fedcba9876543210fedcba9876543210',
+    MY_TELEGRAM_SESSION: 'StringSession("1BQANOTE1234567890abcdefghi==")',
+  });
+  assert.equal(parsedCustomKeys.configured, true);
+  assert.equal(parsedCustomKeys.apiId, 9876543);
+  assert.equal(parsedCustomKeys.session, '1BQANOTE1234567890abcdefghi==');
+
+  const mtprotoErrHtml = formatPurge48hLimitSummaryHtml({
+    scannedIds: 14000,
+    skippedTooOld: 184,
+    mtprotoConfigured: true,
+    mtprotoError: '<script>FLOOD_WAIT</script>',
+  });
+  assert.equal(mtprotoErrHtml.includes('&lt;script&gt;FLOOD_WAIT&lt;/script&gt;'), true);
+  assert.equal(mtprotoErrHtml.includes('TELEGRAM_SESSION'), false);
 });
 
 test('isCasualAckOrGreeting and isNonCaSentinelOrRefusal prevent repeated CA-only spam', () => {
@@ -428,11 +657,376 @@ test('isTelegramAdminLockError and buildMtprotoAdminRights support owner overrid
   assert.equal(validHook.baseUrl, 'https://my-ca-bot.onrender.com');
   assert.equal(validHook.webhookEndpoint, 'https://my-ca-bot.onrender.com/api/telegram/webhook');
 
-  const zipBytes = buildZipArchiveBytes([
-    { name: 'bot.py', content: 'print("hello")\n' },
-    { name: 'requirements.txt', content: 'python-telegram-bot==21.10\n' },
-  ]);
-  assert.equal(zipBytes[0], 0x50); // 'P'
-  assert.equal(zipBytes[1], 0x4b); // 'K'
-  assert.ok(zipBytes.length > 100);
+  assert.equal(
+    extractPublicOriginFromHeaders({
+      'x-forwarded-host': 'ca-rose-bot-123.asia-northeast1.run.app',
+      'x-forwarded-proto': 'https',
+    }),
+    'https://ca-rose-bot-123.asia-northeast1.run.app'
+  );
+  assert.equal(
+    extractPublicOriginFromHeaders({
+      host: 'localhost:3000',
+      'x-forwarded-proto': 'http',
+    }),
+    null
+  );
+  assert.equal(
+    extractPublicOriginFromHeaders({
+      'x-forwarded-host': 'ais-dev-abc.asia-northeast1.run.app',
+      'x-forwarded-proto': 'https',
+    }),
+    null
+  );
 });
+
+test('buildTagFiveChunks splits into batches of 5 for real push notifications in visible and hidden modes', () => {
+  const members12 = Array.from({ length: 12 }, (_, idx) => ({
+    user_id: 7000 + idx,
+    username: idx % 2 === 0 ? `ca_user_${idx}` : null,
+    full_name: `Student ${idx}`,
+    is_active: true,
+    is_bot: false,
+  }));
+
+  const visible = buildTagFiveChunks(members12, 'Class Starting Now', 'visible');
+  assert.equal(visible.totalCount, 12);
+  assert.equal(visible.chunkCount, 3);
+  assert.equal(visible.chunks[0].count, 5);
+  assert.equal(visible.chunks[1].count, 5);
+  assert.equal(visible.chunks[2].count, 2);
+  assert.ok(visible.chunks[0].htmlText.includes('@ca_user_0'));
+  assert.ok(visible.chunks[0].htmlText.includes('tg://user?id=7001'));
+
+  const hidden = buildTagFiveChunks(members12, 'Silent Ping', 'hidden');
+  assert.equal(hidden.totalCount, 12);
+  assert.equal(hidden.chunkCount, 3);
+  assert.ok(hidden.chunks[0].htmlText.includes('tg://user?id=7000'));
+  assert.ok(!hidden.chunks[0].htmlText.includes('@ca_user_0'));
+});
+
+test('formatTagExportJson and parseTagImportBackup roundtrip members and extract text_mention entities', () => {
+  const exported = formatTagExportJson(sampleMembers);
+  const parsedJson = parseTagImportBackup(exported);
+  assert.equal(parsedJson.length, 2);
+  assert.equal(parsedJson[0].userId, 101);
+  assert.equal(parsedJson[0].username, 'ca_meera');
+  assert.equal(parsedJson[1].userId, 102);
+
+  const entityRestored = parseTagImportBackup('Meera and Aman', [
+    {
+      type: 'text_mention',
+      offset: 0,
+      length: 5,
+      user: { id: 8881, is_bot: false, first_name: 'Meera', username: 'meera_tax' },
+    },
+    {
+      type: 'text_mention',
+      offset: 10,
+      length: 4,
+      user: { id: 8882, is_bot: false, first_name: 'Aman' },
+    },
+  ]);
+  assert.equal(entityRestored.length, 2);
+  assert.equal(entityRestored[0].username, 'meera_tax');
+  assert.equal(entityRestored[1].fullName, 'Aman');
+
+  assert.equal(computeAntiSpamTagDelayMs(0, 20), 0);
+  assert.equal(computeAntiSpamTagDelayMs(2, 4), 1100);
+  assert.equal(computeAntiSpamTagDelayMs(2, 20), 1200);
+  assert.equal(computeAntiSpamTagDelayMs(6, 20), 3200);
+});
+
+test('selectDiverseFallbackModels spreads attempts across model families and parseGeminiErrorDetails sets clear traceLabel', () => {
+  const picked = selectDiverseFallbackModels(
+    [
+      'gemini-3.5-flash',
+      'gemini-3.6-flash',
+      'gemini-3.7-flash',
+      'gemini-2.5-flash',
+      'gemini-2.5-flash-lite',
+      'gemini-3-flash-preview',
+      'gemini-4-hydrogen',
+    ],
+    new Set(['gemini-4-hydrogen']),
+    5
+  );
+  assert.equal(picked.includes('gemini-4-hydrogen'), false);
+  assert.equal(picked[0], 'gemini-2.5-flash');
+  assert.equal(picked[1], 'gemini-2.5-flash-lite');
+  assert.ok(picked.includes('gemini-3-flash-preview'));
+
+  const timedOut = parseGeminiErrorDetails(new Error('Gemini (gemini-3.5-flash) timed out after 11s'));
+  assert.equal(timedOut.traceLabel, 'timeout');
+  assert.equal(timedOut.shouldFallbackModel, true);
+
+  const apiErrWithStatusProp = parseGeminiErrorDetails(Object.assign(new Error('Service temporarily busy'), { status: 503 }));
+  assert.equal(apiErrWithStatusProp.code, 503);
+  assert.equal(apiErrWithStatusProp.traceLabel, '503');
+});
+
+test('studio helpers sanitize free chat models, deduplicate safe grounding URLs, normalize audio MIME, and format durations', () => {
+  assert.equal(sanitizeStudioChatModel('gemini-3.1-flash-lite'), 'gemini-3.1-flash-lite');
+  assert.equal(sanitizeStudioChatModel('gemini-4-hydrogen'), 'gemini-4-hydrogen');
+  assert.equal(sanitizeStudioChatModel('gemini-4-carbon'), 'gemini-4-hydrogen');
+  assert.equal(sanitizeStudioChatModel(undefined), 'gemini-4-hydrogen');
+
+  const sources = extractGroundingSources({
+    groundingChunks: [
+      { web: { uri: 'https://www.icai.org/post/exam-schedule', title: 'ICAI Exam Dates' } },
+      { web: { uri: 'https://www.icai.org/post/exam-schedule', title: 'Duplicate URL' } },
+      { web: { uri: 'javascript:alert(1)', title: 'Bad Scheme' } },
+      { web: { uri: 'https://cbic.gov.in/circulars', title: '   ' } },
+      { web: { uri: 'not-a-valid-url', title: 'Invalid' } },
+    ],
+  });
+  assert.equal(sources.length, 2);
+  assert.deepEqual(sources[0], { title: 'ICAI Exam Dates', uri: 'https://www.icai.org/post/exam-schedule' });
+  assert.deepEqual(sources[1], { title: 'https://cbic.gov.in/circulars', uri: 'https://cbic.gov.in/circulars' });
+  assert.deepEqual(extractGroundingSources(null), []);
+
+  assert.equal(sanitizeAudioMimeType('audio/webm;codecs=opus'), 'audio/webm');
+  assert.equal(sanitizeAudioMimeType('audio/mp3'), 'audio/mpeg');
+  assert.equal(sanitizeAudioMimeType('audio/wav'), 'audio/wav');
+  assert.equal(sanitizeAudioMimeType('application/octet-stream'), 'audio/webm');
+
+  assert.equal(formatDurationClock(0), '00:00');
+  assert.equal(formatDurationClock(65), '01:05');
+  assert.equal(formatDurationClock(-4), '00:00');
+});
+
+test('dictionary language detection matches English, Hindi Devanagari, Hinglish, and explicit target overrides', () => {
+  assert.equal(detectPreferredReplyLanguage('ephemeral'), 'english');
+  assert.equal(detectPreferredReplyLanguage('what is the meaning of indemnity'), 'english');
+  assert.equal(detectPreferredReplyLanguage('ephemeral in hindi'), 'hindi');
+  assert.equal(detectPreferredReplyLanguage('अभिप्राय का अर्थ'), 'hindi');
+  assert.equal(detectPreferredReplyLanguage('estoppel ka matlab kya hai'), 'hinglish');
+  assert.equal(detectPreferredReplyLanguage('indemnity meaning hindi mai'), 'hindi');
+  assert.equal(detectPreferredReplyLanguage('ephemeral', 'hindi'), 'hindi');
+
+  assert.equal(isDictionaryLookupRequest('indemnity ka matlab batao'), true);
+  assert.equal(isDictionaryLookupRequest('what is the meaning of estoppel'), true);
+  assert.equal(isDictionaryLookupRequest('hello how are you'), false);
+
+  const builtHi = buildDictionaryLookupPrompt('indemnity in hindi');
+  assert.equal(builtHi.detectedLanguage, 'hindi');
+  assert.ok(builtHi.prompt.includes('Hindi (Devanagari'));
+  assert.ok(builtHi.prompt.includes('CA Foundation, CA Intermediate, or CA Final'));
+
+  const builtEn = buildDictionaryLookupPrompt('ephemeral');
+  assert.equal(builtEn.detectedLanguage, 'english');
+  assert.ok(builtEn.prompt.includes('English'));
+});
+
+test('ICAI checker helpers normalize image/PDF MIME, extract Telegram media in order, and build strict ICAI prompts', () => {
+  assert.equal(normalizeDocumentOrImageMime('application/pdf', 'paper.pdf'), 'application/pdf');
+  assert.equal(normalizeDocumentOrImageMime('application/octet-stream', 'MTP_Nov26.PDF'), 'application/pdf');
+  assert.equal(normalizeDocumentOrImageMime('image/jpg', 'ans.jpg'), 'image/jpeg');
+  assert.equal(normalizeDocumentOrImageMime('image/png', 'sheet.png'), 'image/png');
+  assert.equal(normalizeDocumentOrImageMime('application/zip', 'archive.zip'), null);
+
+  assert.equal(inferDocumentAnalysisMode('please check my answer sheet for mistakes'), 'strict_check');
+  assert.equal(inferDocumentAnalysisMode('iska answer solve krke batao'), 'solve_read');
+  assert.equal(inferDocumentAnalysisMode('ye doubt hai isme step 2 kyu aaya'), 'solve_read');
+  assert.equal(inferDocumentAnalysisMode('ye question check krke solve krdo'), 'solve_read');
+  assert.equal(inferDocumentAnalysisMode('evaluate Q3 strict marks'), 'strict_check');
+  assert.equal(inferDocumentAnalysisMode('', 'strict_check'), 'strict_check');
+
+  assert.equal(inferCaExamLevel('CA Final FR Ind AS 115 question'), 'final');
+  assert.equal(inferCaExamLevel('CA Intermediate Corporate Law Sec 124'), 'intermediate');
+  assert.equal(inferCaExamLevel('CA Foundation Business Laws'), 'foundation');
+  assert.equal(inferCaExamLevel('Random question'), 'auto');
+
+  const extracted = extractTelegramMediaCandidates(
+    {
+      photo: [
+        { file_id: 'small_1', file_size: 1200 },
+        { file_id: 'large_ans_1', file_size: 55000 },
+      ],
+    },
+    {
+      document: {
+        file_id: 'qp_pdf_1',
+        file_name: 'CA_Inter_Law_QP.pdf',
+        mime_type: 'application/pdf',
+        file_size: 210000,
+      },
+    }
+  );
+  assert.equal(extracted.length, 2);
+  assert.equal(extracted[0].source, 'reply');
+  assert.equal(extracted[0].fileId, 'qp_pdf_1');
+  assert.equal(extracted[0].mimeType, 'application/pdf');
+  assert.equal(extracted[1].source, 'message');
+  assert.equal(extracted[1].fileId, 'large_ans_1');
+  assert.equal(extracted[1].mimeType, 'image/jpeg');
+
+  const strictBuilt = buildIcaiCheckerPrompt({
+    userPrompt: 'CA Inter Law answer check kro aur sari galti batao',
+    attachmentLabels: ['ans1.jpg'],
+  });
+  assert.equal(strictBuilt.mode, 'strict_check');
+  assert.equal(strictBuilt.caLevel, 'intermediate');
+  assert.equal(strictBuilt.detectedLanguage, 'hinglish');
+  assert.ok(strictBuilt.prompt.includes('STRICT ICAI EXAMINER CHECKING'));
+  assert.ok(strictBuilt.prompt.includes('⚡ Minor & Micro Slips'));
+  assert.ok(strictBuilt.prompt.includes('CA INTERMEDIATE'));
+
+  const doubtBuilt = buildIcaiCheckerPrompt({
+    userPrompt: 'ye doubt hai isko samjhao working note ke saath',
+    attachmentLabels: ['doubt_question.pdf'],
+  });
+  assert.equal(doubtBuilt.mode, 'solve_read');
+  assert.equal(doubtBuilt.detectedLanguage, 'hinglish');
+  assert.ok(doubtBuilt.prompt.includes('RESOLVE THE EXACT DOUBT ASKED ALONGSIDE THE IMAGE/PDF'));
+  assert.ok(doubtBuilt.prompt.includes('CRITICAL — Student\'s Message / Caption / Doubt Sent Alongside the Image/File'));
+
+  const bareSolve = buildIcaiCheckerPrompt({
+    mode: 'solve_read',
+    attachmentLabels: ['full_question.jpg'],
+  });
+  assert.ok(bareSolve.prompt.includes('READ ATTACHMENT & SOLVE STUDENT DOUBT'));
+
+  const embeddedEnd = extractImageDoubtCommand('Sir isme step 3 me 18% kyu laga? /doubt');
+  assert.equal(embeddedEnd?.command, 'doubt');
+  assert.equal(embeddedEnd?.cleanedPrompt, 'Sir isme step 3 me 18% kyu laga?');
+
+  const embeddedBotMid = extractImageDoubtCommand('Please check Q4(a)\n/doubt@ca_icai_bot sirf working note batao');
+  assert.equal(embeddedBotMid?.command, 'doubt');
+  assert.equal(embeddedBotMid?.cleanedPrompt, 'Please check Q4(a) sirf working note batao');
+
+  assert.equal(extractImageDoubtCommand('Bhai /ban krna isko'), null);
+
+  const combinedDoubt = assembleDocumentDoubtPrompt({
+    replyText: 'Bhai yeh CA Inter GST Q4 hai',
+    adjacentTexts: ['Isme ITC block kyu hua sec 17(5)?', 'Bhai yeh CA Inter GST Q4 hai'],
+    commandArgs: 'Step 2 specifically explain karo',
+  });
+  assert.ok(combinedDoubt.includes('Image/File Caption / Referenced Message: Bhai yeh CA Inter GST Q4 hai'));
+  assert.ok(combinedDoubt.includes("Student's Accompanying Message Sent With Image: Isme ITC block kyu hua sec 17(5)?"));
+  assert.ok(combinedDoubt.includes('Student Doubt / Specific Question: Step 2 specifically explain karo'));
+});
+
+test('CA Finance Act amendment context, amendment query detection, and config fallback work accurately', () => {
+  const ctxDec = buildCurrentCaAmendmentContext(new Date('2026-12-09T10:00:00Z'));
+  assert.ok(ctxDec.includes('2026-12-09 IST'));
+  assert.ok(ctxDec.includes('FY): 2026-27'));
+  assert.ok(ctxDec.includes('AY): 2027-28'));
+  assert.ok(ctxDec.includes('FINANCE ACT & AMENDMENT ACCURACY RULE'));
+
+  const ctxFeb = buildCurrentCaAmendmentContext(new Date('2027-02-15T10:00:00Z'));
+  assert.ok(ctxFeb.includes('FY): 2026-27'));
+  assert.ok(ctxFeb.includes('AY): 2027-28'));
+
+  assert.equal(isAmendmentSensitiveCaQuery('CA Inter Direct Tax Sec 87A rebate Finance Act'), true);
+  assert.equal(isAmendmentSensitiveCaQuery('CA Final GST ITC block 17(5) latest amendment'), true);
+  assert.equal(isAmendmentSensitiveCaQuery('ephemeral word meaning'), false);
+
+  const checkerWithAmendment = buildIcaiCheckerPrompt({
+    userPrompt: 'Check this CA Final Direct Tax Sec 115BAC computation',
+    attachmentLabels: ['tax_sheet.png'],
+  });
+  assert.ok(checkerWithAmendment.prompt.includes('LIVE STATUTORY & ICAI AMENDMENT CONTEXT'));
+  assert.ok(checkerWithAmendment.prompt.includes('Applicable AY & 🏆 Score Verdict'));
+
+  const groundingErr400 = parseGeminiErrorDetails(
+    new Error('{"error":{"code":400,"message":"GOOGLE_SEARCH tool not supported with this configuration","status":"INVALID_ARGUMENT"}}')
+  );
+  assert.equal(groundingErr400.code, 400);
+  assert.equal(groundingErr400.shouldFallbackModel, true);
+});
+
+test('formatMarkdownToTelegramHtml and buildTelegramHtmlChunks style headings, badges, boxes, tables, and blockquotes safely', () => {
+  const sampleMd = [
+    '### 🎯 Direct Doubt Resolution',
+    'Applied **`Sec 115BAC`** with *Mohori Bibee* check (`a < b & c > d`).',
+    '',
+    '```text',
+    'Cash A/c  Dr.  50,000',
+    '   To Loan    50,000',
+    '```',
+    '',
+    '| Head | Amount |',
+    '| --- | --- |',
+    '| PGBP | 10,00,000 |',
+    '',
+    '- Step 1 check limit',
+    '> 💡 **Exam Tip:** Always write Narration!',
+  ].join('\n');
+
+  const html = formatMarkdownToTelegramHtml(sampleMd);
+  assert.ok(html.includes('<b><u>🎯 Direct Doubt Resolution</u></b>'));
+  assert.ok(html.includes('<code>Sec 115BAC</code>'));
+  assert.ok(html.includes('<i>Mohori Bibee</i>'));
+  assert.ok(html.includes('<code>a &lt; b &amp; c &gt; d</code>'));
+  assert.ok(html.includes('<pre>Cash A/c  Dr.  50,000'));
+  assert.ok(html.includes('<pre>Head'));
+  assert.ok(html.includes('• Step 1 check limit'));
+  assert.ok(html.includes('<blockquote>💡 <b>Exam Tip:</b> Always write Narration!</blockquote>'));
+
+  const longSection = Array.from({ length: 120 }, (_, i) => `### 📌 Point ${i + 1}\n**Rule ${i + 1}:** Apply \`Sec ${10 + i}\` carefully.`).join('\n\n');
+  const chunks = buildTelegramHtmlChunks(longSection, 1200);
+  assert.ok(chunks.length >= 3);
+  for (const ch of chunks) {
+    assert.ok(ch.length <= 1200);
+    const openB = (ch.match(/<b>/g) || []).length;
+    const closeB = (ch.match(/<\/b>/g) || []).length;
+    assert.equal(openB, closeB);
+  }
+});
+
+test('search grounding bypass detection and cooldown handle 429 quota without blocking direct model calls', () => {
+  clearSearchGroundingCooldown();
+  assert.equal(isSearchGroundingOnCooldown(1000), false);
+  markSearchGroundingCooldown(60_000, 1000);
+  assert.equal(isSearchGroundingOnCooldown(30_000), true);
+  assert.equal(isSearchGroundingOnCooldown(62_000), false);
+  clearSearchGroundingCooldown();
+
+  const quota429 = parseGeminiErrorDetails(
+    new Error('{"error":{"code":429,"message":"You exceeded your current quota","status":"RESOURCE_EXHAUSTED"}}')
+  );
+  assert.equal(isSearchGroundingBypassableError(quota429), true);
+
+  const key403 = parseGeminiErrorDetails(
+    new Error('{"error":{"code":403,"message":"API_KEY_INVALID","status":"PERMISSION_DENIED"}}')
+  );
+  assert.equal(isSearchGroundingBypassableError(key403), false);
+
+  const emptyResp = parseGeminiErrorDetails(
+    new Error('Model returned an empty response (MALFORMED_FUNCTION_CALL).')
+  );
+  assert.equal(emptyResp.retryable, true);
+  assert.equal(emptyResp.shouldFallbackModel, true);
+  assert.equal(emptyResp.traceLabel, 'empty');
+});
+
+test('t.me username link parsing and unresolved target help work for /ban and moderation commands', () => {
+  const fromLink = resolveTargetWithArgs(['https://t.me/Rohan_CA', 'spam'], null, sampleMembers);
+  assert.equal(fromLink.mentionUsername, 'rohan_ca');
+  assert.equal(fromLink.member?.user_id, 102);
+  assert.deepEqual(fromLink.remainingArgs, ['spam']);
+
+  const fromShortLink = resolveTargetWithArgs(['t.me/ravikohli1'], null, sampleMembers);
+  assert.equal(fromShortLink.mentionUsername, 'ravikohli1');
+  assert.equal(fromShortLink.member, null);
+
+  const withoutSession = formatUnresolvedTargetError({
+    username: '@ravikohli1',
+    mtprotoConfigured: false,
+  });
+  assert.ok(withoutSession.includes('@ravikohli1'));
+  assert.ok(withoutSession.includes('TELEGRAM_SESSION'));
+  assert.ok(withoutSession.includes('numeric User ID'));
+
+  const withSession = formatUnresolvedTargetError({
+    username: 'ravikohli1',
+    mtprotoConfigured: true,
+    mtprotoError: 'No user has "ravikohli1" as username',
+  });
+  assert.ok(withSession.includes('Could not find @ravikohli1 on Telegram'));
+  assert.ok(withSession.includes('No user has "ravikohli1" as username'));
+});
+
+
+
